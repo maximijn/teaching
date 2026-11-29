@@ -1,0 +1,458 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Microcircuit Sandbox v5b Patched</title>
+<style>
+    body{font-family:Arial;margin:12px}
+    button{margin:2px;padding:6px}
+    svg{border:1px solid #999;background:white;width:100%}
+    #canvas{height:650px}
+    #trace{height:280px}
+    #time{font-weight:bold}
+    .toolbar{margin-bottom:8px}
+    /*=== NEW ===  styling for the neuron‑tick selector */
+    #neuron-ticks label{margin-right:12px;cursor:pointer}
+    #activity-out{background:#f8f8f8;border:1px solid #ccc;padding:6px;
+                 max-height:180px;overflow:auto;font-family:monospace}
+    /*=== END NEW ===*/
+</style>
+</head>
+<body>
+
+<h2>Microcircuit Sandbox v5b Patched</h2>
+
+<div class="toolbar">
+    <button id="addE">+ Excitatory Neuron</button>
+    <button id="addI">+ Inhibitory Neuron</button>
+    <button id="connect">Connect</button>
+    <button id="delete">Delete</button>
+    <button id="stim">Stimulate</button>
+    <button id="step">Step</button>
+    <button id="run">Run</button>
+    <button id="stop">Stop</button>
+    <button id="resetA">Reset Activity</button>
+    <button id="resetC">Reset Circuit</button>
+
+    <!--=== NEW=== utility buttons -->
+    <button id="export-traces-btn">Export Traces (CSV)</button>
+    <button id="save-circuit-btn">Save Circuit (JSON)</button>
+    <button id="load-circuit-btn">Load Circuit …</button>
+    <button id="export-metadata-btn">Export Experiment Metadata</button>
+    <input type="file" id="load-circuit-input" accept=".json" style="display:none">
+</div>
+
+<div>
+    <span id="time">Timestep: 0</span> |
+    Decay (% per timestep):
+    <input type="number" id="decayInput" value="95" min="0" max="100" step="1">
+</div>
+
+<hr>
+
+<div id="canvasContainer"><svg id="canvas"></svg></div>
+
+<hr>
+
+<svg id="trace"></svg>
+
+<!-- container for the per‑neuron “tick” check‑boxes -->
+<div id="neuron-ticks"></div>
+
+<!-- raw activity numbers for the selected neurons -->
+<pre id="activity-out">Select a neuron (or none) to see its activity values.</pre>
+
+<!-- container used by the original “show/hide trace” check‑boxes -->
+<div id="traceChecks"></div>
+
+<p id="status">Ready</p>
+
+<script>
+/*=====================================================================
+   1️⃣ GLOBALS & BASIC HELPERS – built from Segment 9028105
+=====================================================================*/
+const TH = 20;
+function getDecay(){ return ((parseFloat(document.getElementById('decayInput')?.value)||95)/100); }
+
+let nodes = [], edges = [], nextId = 0, mode = '', source = null, drag = null,
+    timestep = 0, pending = [], timer = null;
+let history = {};
+const MAX_HISTORY = 200;
+const svg = document.getElementById('canvas');
+const trace = document.getElementById('trace');
+
+/*=====================================================================
+   2️⃣ NODE COLOUR – Segment 9028104
+=====================================================================*/
+function nodeColor(n){
+    if(n.activity<=0) return n.type==='E'?'#2ecc71':'#e74c3c';
+    const r = Math.min(255, 80 + n.activity*1.7);
+    const g = Math.max(0, 255 - n.activity*1.7);
+    return 'rgb('+r+','+g+',0)';
+}
+
+/*=====================================================================
+   3️⃣ ADD NODE – continuation of Segment 9028105
+=====================================================================*/
+function addNode(type){
+    const n = {id: nextId++, type: type,
+               x: 120 + Math.random()*700,
+               y: 100 + Math.random()*400,
+               activity: 0};
+    nodes.push(n);
+    history[n.id] = [];
+    updateChecks();           // original trace‑visibility check‑boxes
+    populateNeuronTicks();    // NEW – keep the N0‑N1‑… selector in sync
+    render();
+}
+
+/*=====================================================================
+   4️⃣ UI – trace‑visibility check‑boxes (Segment 9028110)
+=====================================================================*/
+function updateChecks(){
+    const d = document.getElementById('traceChecks');
+    if(d) d.innerHTML = '';
+    nodes.forEach(n=>{
+        const l = document.createElement('label');
+        const c = document.createElement('input');
+        c.type='checkbox'; c.checked=true; c.id='cb'+n.id;
+        c.onchange = renderTrace;
+        l.appendChild(c);
+        l.append(' N'+n.id+' ');
+        if(d) d.appendChild(l);
+    });
+}
+
+/*=== NEW===  Populate the “N0 N1 N2 …” tick list */
+function populateNeuronTicks(){
+    const container = document.getElementById('neuron-ticks');
+    container.innerHTML = '';
+    nodes.forEach(n=>{
+        const lbl = document.createElement('label');
+        const chk = document.createElement('input');
+        chk.type='checkbox';
+        chk.dataset.id = n.id;                     // store neuron id
+        chk.addEventListener('change',()=>{        // update view on change
+            showSelectedActivities();
+            renderTrace();
+        });
+        lbl.appendChild(chk);
+        lbl.append(' N'+n.id+' ');
+        container.appendChild(lbl);
+    });
+}
+
+/*=== NEW=== Show raw activity numbers for the tick‑selected neurons */
+function showSelectedActivities(){
+    const out = document.getElementById('activity-out');
+    const checked = Array.from(document.querySelectorAll('#neuron-ticks input:checked'));
+    if(checked.length===0){
+        out.textContent='Select a neuron (or none) to see its activity values.';
+        return;
+    }
+    const lines = [];
+    checked.forEach(cb=>{
+        const id = parseInt(cb.dataset.id);
+        const hist = history[id]||[];
+        lines.push('--- Neuron '+id+' ---');
+        if(hist.length===0) lines.push('(no activity recorded yet)');
+        else hist.forEach((v,i)=>lines.push(`t=${i}\t${v.toFixed(2)}%`));
+    });
+    out.textContent = lines.join('\n');
+}
+
+/*=====================================================================
+   5️⃣ TIME DISPLAY – Segment 9028110 (partial)
+=====================================================================*/
+function updateTime(){ document.getElementById('time').textContent='Timestep: '+timestep; }
+
+/*=====================================================================
+   6️⃣ CANVAS RENDERING – edges (Segment 9028103) + nodes (Segment 9028114/9028112)
+=====================================================================*/
+function render(){
+    svg.innerHTML='';                                   // clear canvas
+
+    /* ---- edges (Segment 9028103) ---- */
+    edges.forEach(e=>{
+        const a = nodes.find(n=>n.id===e.from);
+        const b = nodes.find(n=>n.id===e.to);
+        if(!a||!b) return;
+        const l = document.createElementNS('http://www.w3.org/2000/svg','line');
+        l.setAttribute('x1',a.x); l.setAttribute('y1',a.y);
+        l.setAttribute('x2',b.x); l.setAttribute('y2',b.y);
+        l.setAttribute('stroke', e.sign>0?'green':'red');
+        l.setAttribute('stroke-width',4);
+        svg.appendChild(l);
+    });
+
+    /* ---- neurons (Segment 9028114 & 9028112) ---- */
+    nodes.forEach(n=>{
+        const c = document.createElementNS('http://www.w3.org/2000/svg','circle');
+        c.setAttribute('cx',n.x); c.setAttribute('cy',n.y);
+        c.setAttribute('r',28);
+        c.setAttribute('fill', nodeColor(n));
+        c.setAttribute('stroke','black');
+        c.setAttribute('stroke-width', n.activity>TH?4:1);
+        c.onmousedown = ()=> drag=n.id;
+
+        /* onclick logic – built from Segments 9028109 & 9028114 */
+        c.onclick = (ev)=>{
+            ev.stopPropagation();
+            if(mode==='delete'){
+                nodes = nodes.filter(x=>x.id!==n.id);
+                edges = edges.filter(e=>e.from!==n.id && e.to!==n.id);
+                delete history[n.id];
+                updateChecks(); populateNeuronTicks(); render(); return;
+            }
+            if(mode==='stim'){
+                n.activity = parseFloat(prompt('Stimulus amplitude','100'))||0;
+                render(); return;
+            }
+            if(mode==='connect'){
+                if(source===null){
+                    source = n.id;                 // first click → remember source
+                }else{
+                    const src = nodes.find(x=>x.id===source);
+                    const w = parseFloat(prompt('Weight','1'))||1;
+                    const d = parseInt(prompt('Delay','1'))||1;
+                    edges.push({
+                        from: source,
+                        to:   n.id,
+                        weight: w,
+                        delay:  d,
+                        sign: src.type==='E'?1:-1      // colour/sign based on source neuron
+                    });
+                    source = null;
+                    render();
+                }
+            }
+        };
+        svg.appendChild(c);
+
+        // ---- labels inside the circle (ID + activity) ----
+        ['N'+n.id, Math.round(n.activity)+'%'].forEach((txt,j)=>{
+            const t = document.createElementNS('http://www.w3.org/2000/svg','text');
+            t.setAttribute('x', n.x);
+            t.setAttribute('y', n.y + (j?14:-2));
+            t.setAttribute('text-anchor','middle');
+            t.setAttribute('fill','white');
+            t.textContent = txt;
+            svg.appendChild(t);
+        });
+    });
+
+    updateTime();
+    renderTrace();          // draw activity traces
+}
+
+/*--------------------------------------------------------------
+   Drag‑move (Segment 9028112)
+--------------------------------------------------------------*/
+svg.onmousemove = (e)=>{
+    if(drag===null) return;
+    const pt = svg.createSVGPoint(); pt.x=e.clientX; pt.y=e.clientY;
+    const p = pt.matrixTransform(svg.getScreenCTM().inverse());
+    const n = nodes.find(x=>x.id===drag);
+    if(n){ n.x = p.x; n.y = p.y; render(); }
+};
+window.onmouseup = ()=> drag = null;
+
+/*=====================================================================
+   7️⃣ SIMULATION STEP – Segments 9028108 & 9028112
+=====================================================================*/
+function advance(){
+    timestep++;
+    const decay = getDecay();
+    nodes.forEach(n=> n.activity *= decay);
+
+    // ---- deliver pending spikes ----
+    pending = pending.filter(sig=>{
+        if(sig.arr <= timestep){
+            const tNode = nodes.find(n=>n.id===sig.to);
+            if(tNode) tNode.activity = Math.max(0, Math.min(100, tNode.activity + sig.val));
+            return false;
+        }
+        return true;
+    });
+
+    // ---- generate new spikes from active neurons ----
+    edges.forEach(e=>{
+        const src = nodes.find(n=>n.id===e.from);
+        if(src && src.activity > TH){
+            pending.push({to:e.to,
+                          val:e.sign*src.activity*e.weight,
+                          arr:timestep+e.delay});
+        }
+    });
+
+    // ---- record history ----
+    nodes.forEach(n=>{
+        history[n.id].push(n.activity);
+        if(history[n.id].length > MAX_HISTORY) history[n.id].shift();
+    });
+
+    render();
+}
+
+/*=====================================================================
+   8️⃣ TRACE VIEW – Segment 9028111 + 9028104 (plus filter)
+=====================================================================*/
+function renderTrace(){
+    trace.innerHTML='';
+
+    // threshold line (Segment 9028104)
+    const thr = document.createElementNS('http://www.w3.org/2000/svg','line');
+    thr.setAttribute('x1',40); thr.setAttribute('x2',980);
+    thr.setAttribute('y1',220); thr.setAttribute('y2',220);
+    thr.setAttribute('stroke','#d35400');
+    thr.setAttribute('stroke-dasharray','8 6');
+    trace.appendChild(thr);
+
+    const cols = ['blue','red','green','purple','orange'];
+
+    // Which neurons are tick‑selected?  (none ⇒ show all, i.e. original behaviour)
+    const ticked = Array.from(document.querySelectorAll('#neuron-ticks input:checked'))
+                        .map(cb=>parseInt(cb.dataset.id));
+    const showAll = ticked.length===0;
+
+    nodes.forEach((n,i)=>{
+        // ---- NEW FILTER ----
+        if(!showAll && !ticked.includes(n.id)) return;
+        // ---- original trace‑visibility filter ----
+        const cb = document.getElementById('cb'+n.id);
+        if(cb && !cb.checked) return;
+        const h = history[n.id]||[];
+        if(h.length<2) return;
+        let d = '';
+        h.forEach((v,j)=>{
+            const x = 40 + j*4;
+            const y = 260 - v*2;
+            d += (j===0?'M':' L') + x + ' ' + y;
+        });
+        const p = document.createElementNS('http://www.w3.org/2000/svg','path');
+        p.setAttribute('d',d);
+        p.setAttribute('stroke',cols[i%cols.length]);
+        p.setAttribute('fill','none');
+        trace.appendChild(p);
+    });
+}
+
+/*=====================================================================
+   9️⃣ TOOLBAR BUTTON HANDLERS – Segments 9028113 & 9028107
+=====================================================================*/
+document.getElementById('addE').onclick = ()=>{ mode=''; addNode('E'); };
+document.getElementById('addI').onclick = ()=>{ mode=''; addNode('I'); };
+document.getElementById('connect').onclick = ()=>{ mode='connect'; source=null; };
+document.getElementById('delete').onclick = ()=>{ mode='delete'; };
+document.getElementById('stim').onclick = ()=>{ mode='stim'; };
+document.getElementById('step').onclick = advance;
+document.getElementById('run').onclick = ()=>{ if(!timer) timer = setInterval(advance,250); };
+document.getElementById('stop').onclick = ()=>{ clearInterval(timer); timer=null; };
+document.getElementById('resetA').onclick = ()=>{ timestep=0; pending=[]; nodes.forEach(n=>n.activity=0);
+    Object.keys(history).forEach(k=>history[k]=[]); render(); };
+document.getElementById('resetC').onclick = ()=>{ timestep=0; pending=[]; nodes=[]; edges=[]; history={}; nextId=0;
+    updateChecks(); populateNeuronTicks(); render(); };
+
+/*=====================================================================
+   10️⃣ INITIAL STATE – Segment 9028107 (adds one E and one I)
+=====================================================================*/
+addNode('E');
+addNode('I');
+
+/*=====================================================================
+   11️⃣ EXPORT / IMPORT HELPERS – the three features you requested
+=====================================================================*/
+function downloadBlob(blob, filename){
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(()=>URL.revokeObjectURL(url),1000);
+}
+
+/* 1️⃣ Export Traces → CSV */
+function exportTracesCSV(){
+    const maxLen = Math.max(...Object.values(history).map(arr=>arr.length));
+    const header = ['neuronId'];
+    for(let i=0;i<maxLen;i++) header.push(`t${i}`);
+    const rows = [header.join(',')];
+    nodes.forEach(n=>{
+        const row = [n.id];
+        const hist = history[n.id]||[];
+        for(let i=0;i<maxLen;i++) row.push(hist[i]!==undefined?hist[i]:'');
+        rows.push(row.join(','));
+    });
+    const csv = rows.join('\r\n');
+    const blob = new Blob([csv],{type:'text/csv;charset=utf-8'});
+    downloadBlob(blob,'traces.csv');
+}
+
+/* 2️⃣ Save Circuit → JSON */
+function saveCircuitJSON(){
+    const circuit = {nodes, edges, nextId, timestep, pending, history};
+    const json = JSON.stringify(circuit,null,2);
+    const blob = new Blob([json],{type:'application/json;charset=utf-8'});
+    downloadBlob(blob,'circuit.json');
+}
+
+/* 3️⃣ Load Circuit – uses the hidden file input */
+function enableCircuitLoader(){
+    const fileInput = document.getElementById('load-circuit-input');
+    document.getElementById('load-circuit-btn')
+            .addEventListener('click',()=>fileInput.click());
+
+    fileInput.addEventListener('change', async ev=>{
+        const file = ev.target.files[0];
+        if(!file) return;
+        try{
+            const txt = await file.text();
+            const obj = JSON.parse(txt);
+            // replace current state
+            nodes    = obj.nodes    || [];
+            edges    = obj.edges    || [];
+            nextId   = obj.nextId   || 0;
+            timestep = obj.timestep || 0;
+            pending  = obj.pending  || [];
+            history  = obj.history  || {};
+            updateChecks(); populateNeuronTicks(); render();
+            alert('Circuit loaded successfully!');
+        }catch(e){
+            console.error(e);
+            alert('Failed to load circuit – see console for details.');
+        }finally{
+            fileInput.value = '';
+        }
+    });
+}
+enableCircuitLoader();
+
+/* 4️⃣ Export Experiment Metadata (optional convenience) */
+function exportMetadata(){
+    const metadata = {
+        title: document.title,
+        date: new Date().toISOString(),
+        version: 'v5b Patched – tick selector + export utilities',
+        nodeCount: nodes.length,
+        edgeCount: edges.length,
+        decayFactor: getDecay(),
+        description: 'Microcircuit demo for a neuroscience class.'
+    };
+    const json = JSON.stringify(metadata,null,2);
+    const blob = new Blob([json],{type:'application/json;charset=utf-8'});
+    downloadBlob(blob,'experiment-metadata.json');
+}
+
+/*=== NEW=== wire the utility buttons */
+document.getElementById('export-traces-btn')
+        .addEventListener('click', exportTracesCSV);
+document.getElementById('save-circuit-btn')
+        .addEventListener('click', saveCircuitJSON);
+document.getElementById('export-metadata-btn')
+        .addEventListener('click', exportMetadata);
+/*=== END NEW===*/
+
+</script>
+</body>
+</html>
